@@ -1,0 +1,87 @@
+name: Windows portable SSH
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: windows-ssh
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'mywinc/my_winc_pub' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_NET_OFFLINE: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Require a pinned source revision
+        env:
+          REVISION: ${{ secrets.SOURCE_REVISION }}
+        run: |
+          if ($env:REVISION -cnotmatch '^[0-9a-f]{40}$') { throw 'No approved source revision' }
+          git config --global core.autocrlf false
+      - name: Check out the approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: mywinc/my_winc
+          ref: ${{ secrets.SOURCE_REVISION }}
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          ssh-strict: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify inputs and build the portable programs
+        env:
+          REVISION: ${{ secrets.SOURCE_REVISION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -cne $env:REVISION) { throw 'Unexpected revision' }
+          $env:OPENSSH_REV = (Get-Content integrations/sources/lock.json -Raw | ConvertFrom-Json).'openssh-portable'.revision
+          function Invoke-BuildCheck([string]$Label, [scriptblock]$Work) {
+            Write-Host "Checking $Label"
+            try { & $Work *> "$env:RUNNER_TEMP\stage.log" }
+            catch {
+              $codes = @(Select-String -Path "$env:RUNNER_TEMP\stage.log" -Pattern '\b(?:CS|MSB|LNK|C|E)\d{4}\b' -AllMatches -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | Select-Object -First 5)
+              $line = $_.InvocationInfo.ScriptLineNumber
+              throw "$Label failed at line $line. Compiler codes $codes"
+            } finally { Remove-Item "$env:RUNNER_TEMP\stage.log" -Force -ErrorAction SilentlyContinue }
+          }
+          Invoke-BuildCheck 'source inventory' { python integrations/provenance/verify_sources.py }
+          Invoke-BuildCheck 'native tools' { ./integrations/openssh/build.ps1 -Destination "$PWD/payload" }
+          Invoke-BuildCheck 'settings panel' { ./integrations/openssh/build-ui.ps1 -Destination "$PWD/payload" }
+          Invoke-BuildCheck 'offline dependencies' { python integrations/provenance/cargo_vendor.py }
+          Invoke-BuildCheck 'toolchain' { rustup toolchain install }
+          Invoke-BuildCheck 'relay tests' { cargo test --release --frozen -p winc-relay }
+          Invoke-BuildCheck 'relay' { cargo build --release --frozen -p winc-relay --bin winc-agent }
+          Copy-Item target/release/winc-agent.exe payload
+          $zip = "$env:RUNNER_TEMP/MyWinc-SSH.zip"
+          Invoke-BuildCheck 'packaging' { ./integrations/openssh/package.ps1 -Payload "$PWD/payload" -Output $zip }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/SSH Panel"
+      - name: Check the settings window and key management
+        id: panel
+        continue-on-error: true
+        shell: powershell
+        run: |
+          try {
+            ./integrations/openssh/test-ui.ps1 -Root "$env:RUNNER_TEMP\SSH Panel" -Output "$env:RUNNER_TEMP\previews" *> $null
+          } catch {
+            $line = $_.InvocationInfo.ScriptLineNumber
+            $kind = $_.Exception.GetBaseException().GetType().Name
+            throw "UI check failed at line $line ($kind)"
+          }
+      - name: Check Windows login and SFTP on loopback
+        run: |
+          try { ./integrations/openssh/test-password.ps1 -Root "$env:RUNNER_TEMP\SSH Panel" *> $null }
+          catch {
+            $line = $_.InvocationInfo.ScriptLineNumber
+            $kind = $_.Exception.GetBaseException().GetType().Name
+            throw "Account check failed at line $line ($kind)"
+          }
+      - name: Require all checks
+        if: steps.panel.outcome != 'success'
+        run: throw 'The settings panel checks did not pass'
