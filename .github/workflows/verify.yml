@@ -87,6 +87,7 @@ jobs:
               raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
           print("Verified the commit ID and complete Git tree.")
       - name: Verify inputs and build the portable programs
+        id: build
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -113,38 +114,45 @@ jobs:
           Invoke-BuildCheck 'packaging' { ./integrations/openssh/package.ps1 -Payload "$PWD/payload" -Output $zip }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/SSH Panel"
       - name: Check the settings window and key management
-        id: panel
-        continue-on-error: true
         run: |
           $check = {
             try {
               ./integrations/openssh/test-ui.ps1 -Root "$env:RUNNER_TEMP\SSH Panel" -Output "$env:RUNNER_TEMP\previews"
             } catch {
-              $_.InvocationInfo.ScriptLineNumber | Set-Content "$env:RUNNER_TEMP\ui-error"
+              $lines = [regex]::Matches($_.ScriptStackTrace, 'test-ui\.ps1:\s*line\s+(\d+)') | ForEach-Object { $_.Groups[1].Value }
+              $cause = $_.Exception.GetBaseException()
+              $kind = $cause.GetType().Name
+              $count = @(Get-ChildItem "$env:RUNNER_TEMP\previews\*.png" -ErrorAction SilentlyContinue).Count
+              $summary = "Panel $kind HR $($cause.HResult) lines $($lines -join ',') renders $count"
+              $summary | Set-Content "$env:RUNNER_TEMP\ui-error" -Encoding ascii
               exit 1
             }
           }
           $check.ToString() | Set-Content "$env:RUNNER_TEMP\panel.ps1"
           & powershell.exe -NoProfile -NonInteractive -STA -File "$env:RUNNER_TEMP\panel.ps1" *> $null
           if ($LASTEXITCODE) {
-            $line = [int](Get-Content "$env:RUNNER_TEMP\ui-error" -ErrorAction SilentlyContinue)
-            throw "Settings panel check failed at line $line"
+            $info = Get-Content "$env:RUNNER_TEMP\ui-error" -ErrorAction SilentlyContinue
+            if ($info -match '^Panel \w+ HR -?\d+ lines [\d,]* renders \d+$') { Write-Host $info }
+            throw 'Settings panel check failed'
           }
       - name: Check Windows login and SFTP on loopback
+        if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           $check = {
             try { ./integrations/openssh/test-password.ps1 -Root "$env:RUNNER_TEMP\SSH Panel" }
             catch {
-              $_.InvocationInfo.ScriptLineNumber | Set-Content "$env:RUNNER_TEMP\login-error"
+              $lines = [regex]::Matches($_.ScriptStackTrace, 'test-password\.ps1:\s*line\s+(\d+)') | ForEach-Object { $_.Groups[1].Value }
+              $message = $_.Exception.GetBaseException().Message
+              "Login lines $($lines -join ',')" | Set-Content "$env:RUNNER_TEMP\login-error"
+              if ($message -match '^Client (ssh|sftp) exited -?\d+\. Signals \[[A-Za-z0-9:, ]*\] OS errors \[[\d, ]*\]$') {
+                $message | Add-Content "$env:RUNNER_TEMP\login-error"
+              }
               exit 1
             }
           }
           $check.ToString() | Set-Content "$env:RUNNER_TEMP\login.ps1"
           & pwsh.exe -NoProfile -NonInteractive -File "$env:RUNNER_TEMP\login.ps1" *> $null
           if ($LASTEXITCODE) {
-            $line = [int](Get-Content "$env:RUNNER_TEMP\login-error" -ErrorAction SilentlyContinue)
-            throw "Windows login check failed at line $line"
+            Get-Content "$env:RUNNER_TEMP\login-error" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            throw 'Windows login check failed'
           }
-      - name: Require all checks
-        if: steps.panel.outcome != 'success'
-        run: throw 'The settings panel checks did not pass'
