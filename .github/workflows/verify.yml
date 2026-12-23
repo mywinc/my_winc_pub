@@ -135,17 +135,19 @@ jobs:
             if ($info -match '^Panel \w+ HR -?\d+ lines [\d,]* renders \d+$') { Write-Host $info }
             throw 'Settings panel check failed'
           }
-      - name: Check Windows login and SFTP on loopback
+      - name: Check public key login and SFTP on loopback
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
+        env:
+          LOGIN_MODE: key
+        run: &account-check |
           $check = {
-            try { ./integrations/openssh/test-password.ps1 -Root "$env:RUNNER_TEMP\SSH Panel" }
+            try { ./integrations/openssh/test-password.ps1 -Mode $env:LOGIN_MODE -Root "$env:RUNNER_TEMP\SSH Panel" }
             catch {
               $lines = [regex]::Matches($_.ScriptStackTrace, 'test-password\.ps1:\s*line\s+(\d+)') | ForEach-Object { $_.Groups[1].Value }
               $message = $_.Exception.GetBaseException().Message
-              "Login lines $($lines -join ',')" | Set-Content "$env:RUNNER_TEMP\login-error"
+              "Login lines $($lines -join ',')" | Set-Content "$env:RUNNER_TEMP\login-$env:LOGIN_MODE-error"
               if ($message -match '^Client (ssh|sftp) exited -?\d+\. Signals \[[A-Za-z0-9:, ]*\] OS errors \[[\d, ]*\]$') {
-                $message | Add-Content "$env:RUNNER_TEMP\login-error"
+                $message | Add-Content "$env:RUNNER_TEMP\login-$env:LOGIN_MODE-error"
               }
               exit 1
             }
@@ -153,6 +155,11 @@ jobs:
           $check.ToString() | Set-Content "$env:RUNNER_TEMP\login.ps1"
           & pwsh.exe -NoProfile -NonInteractive -File "$env:RUNNER_TEMP\login.ps1" *> $null
           if ($LASTEXITCODE) {
-            Get-Content "$env:RUNNER_TEMP\login-error" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            Get-Content "$env:RUNNER_TEMP\login-$env:LOGIN_MODE-error" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
             throw 'Windows login check failed'
           }
+      - name: Check password login and SFTP on loopback
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        env:
+          LOGIN_MODE: password
+        run: *account-check
