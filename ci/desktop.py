@@ -159,6 +159,7 @@ def desktop(system):
             executable, = matches
             shutil.copy2(executable, harness / f"{name}.exe")
     else:
+        copy_files(bundle, TARGET / "winc-watch", TARGET / "winc-relay-server")
         run("relay bundle", "tar", "-czf", STAGE / DIST / "mywinc-relay-linux-x64.tar.gz",
             "-C", bundle, "winc-agent", "winc-relay-server", "README.zh-CN.md", "studio.conf",
             "LICENSE", "NOTICE")
@@ -233,13 +234,14 @@ def main(task):
     revision = (ROOT / "source.sha").read_text(encoding="ascii").strip()
     if not re.fullmatch("[a-f0-9]{40}", revision):
         raise ValueError("invalid source identity")
-    if "v" + Path("VERSION").read_text().strip() != os.environ["GITHUB_REF_NAME"]:
+    version_tag = os.environ["GITHUB_REF_NAME"].split("+", 1)[0]
+    if "v" + Path("VERSION").read_text().strip() != version_tag:
         raise ValueError("version mismatch")
     # Private jobs must not inherit transfer settings or public workflow output channels.
     for key in ("TRANSFER_KEY", "SOURCE_TREE", "SOURCE_ARCHIVE", "GITHUB_TOKEN", "GH_TOKEN",
                 "GITHUB_STEP_SUMMARY", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STATE"):
         os.environ.pop(key, None)
-    os.environ.update(GITHUB_REPOSITORY="mywinc/my_winc", GITHUB_SHA=revision,
+    os.environ.update(GITHUB_REPOSITORY="mywinc/my_winc", GITHUB_SHA=revision, GITHUB_REF_NAME=version_tag,
                       GITHUB_WORKSPACE=str(Path.cwd()), PYTHONUTF8="1")
     if task == "openssh":
         powershell("static Windows OpenSSH", "build.ps1", "-Destination", STAGE.resolve())

@@ -58,7 +58,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--attempt", type=int, default=1)
     args = parser.parse_args()
+    require(1 <= args.attempt <= 9999, "构建次数不在允许范围内。")
+    public_tag = args.tag if args.attempt == 1 else f"{args.tag}+ci.{args.attempt}"
     tag = args.tag
     os.umask(0o077)
     require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", tag), "版本标签格式错误。")
@@ -81,17 +84,20 @@ def main():
     meta = gh.read(f"repos/{repo}")
     require(meta["full_name"] == repo and meta["visibility"] == "public" and meta["permissions"]["push"]
             and gh.read(f"repos/{repo}/commits/main")["sha"] == workflow, "公仓不匹配。")
-    require(not gh.read(f"repos/{repo}/git/matching-refs/tags/{tag}"), "不能覆盖公仓已有标签。")
+    refs = gh.read(f"repos/{repo}/git/matching-refs/tags/{public_tag}")
+    ref = "refs/tags/" + public_tag
+    require(all(entry["ref"] != ref for entry in refs) and not git("tag", "--list", public_tag),
+            "不能覆盖已有标签。")
     flows = gh.read(f"repos/{repo}/actions/workflows")
     require(flows["total_count"] == 2 and {x["path"] for x in flows["workflows"] if x["state"] == "active"}
             == {WORKFLOW, ".github/workflows/verify.yml"}, "请先复核公仓的工作流。")
     require(not NAMES.intersection(secret_names(gh, repo)), "有在用的同名配置，不能覆盖。")
     args.state.mkdir(mode=0o700, parents=True)
     key = secrets.token_hex(32)
-    for file, text in (("source.sha", source), ("workflow.sha", workflow), ("transfer.key", key)):
+    for file, text in (("source.sha", source), ("workflow.sha", workflow),
+                       ("public.tag", public_tag), ("transfer.key", key)):
         (args.state / file).write_text(text + "\n", encoding="ascii")
-    ref = "refs/tags/" + tag
-    managed(gh, "git", "tag", "-a", tag, workflow, "-m", f"MyWinc release checks {tag}")
+    managed(gh, "git", "tag", "-a", public_tag, workflow, "-m", f"MyWinc release checks {public_tag}")
     require(git("rev-parse", f"{ref}^{{commit}}") == workflow, "本地标签不符。")
     print("已核对私仓标签和公仓工作流，正在调度。", flush=True)
     owned = set()
@@ -110,7 +116,7 @@ def main():
             pass
         for attempt in range(14):
             runs = gh.read(f"repos/{repo}/actions/workflows/candidate.yml/runs?head_sha={workflow}&event=push")
-            entries = [r for r in runs["workflow_runs"] if r["head_branch"] == tag
+            entries = [r for r in runs["workflow_runs"] if r["head_branch"] == public_tag
                        and r["head_sha"] == workflow and r["path"] == WORKFLOW]
             if len(entries) == 1:
                 run_id = str(entries[0]["id"])

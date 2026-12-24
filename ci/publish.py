@@ -182,7 +182,7 @@ class GitHub:
 def unpack(root, name, args, repo, source, workflow):
     (root / "source.sha").write_text(source + "\n", encoding="ascii")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
-    env.update(GITHUB_REPOSITORY=repo, GITHUB_REF_NAME=args.tag, GITHUB_RUN_ID=args.run_id,
+    env.update(GITHUB_REPOSITORY=repo, GITHUB_REF_NAME=args.public_tag, GITHUB_RUN_ID=args.run_id,
                GITHUB_SHA=workflow, TRANSFER_KEY=state_value(args.state / "transfer.key", "[0-9a-f]{64}"))
     result = subprocess.run([sys.executable, "-I", str(CI / "transfer.py"), "unpack", name + "=dist"],
                             env=env, cwd=root, capture_output=True, timeout=600)
@@ -284,6 +284,16 @@ def publish(gh, repo, args, source, workflow, dist, digests, android):
     require(current["draft"] and current["tag_name"] == tag and current["body"] == note
             and current["prerelease"] == rc, "草稿已变化，未发布。")
     require(not missing_assets(current, digests, dist), "附件未上传完成，请保留状态目录重试。")
+    receipt = args.state / "verified.json"
+    if not receipt.exists():
+        with receipt.open("x", encoding="ascii") as output:
+            json.dump(digests, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+    info = receipt.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077 and 0 < info.st_size <= 65536
+            and json.loads(receipt.read_text(encoding="ascii")) == digests, "已保存的附件记录不符。")
     gh.invoke("api", "--hostname", "github.com", "--method", "PATCH", endpoint,
               "-F", "draft=false", *(["-f", "make_latest=false"] if rc else []))
     final = gh.read(endpoint)
@@ -319,16 +329,19 @@ def main():
     require(android or not args.sign_android, "非 Android 包不能使用签名开关。")
     name = "unsigned" if android else "release"
     gh = GitHub()
-    gh.verify_run(repo, args.tag, args.run_id, workflow)
+    record = args.state / "public.tag"
+    args.public_tag = (state_value(record, re.escape(args.tag) + r"(?:\+ci\.[1-9][0-9]*)?")
+                       if record.exists() else args.tag)
+    gh.verify_run(repo, args.public_tag, args.run_id, workflow)
     gh.private_target(target, args.tag, source)
     with tempfile.TemporaryDirectory(prefix="mywinc-publish-") as directory:
         root = Path(directory)
         gh.download(repo, args.run_id, name, root)
-        if android and not args.sign_android:
-            print("Android 密文已验证，未签名或发布。")
-            return
         dist = unpack(root, name, args, repo, source, workflow)
         digests = validate(dist, ANDROID | {"unsigned.apk"} if android else DESKTOP, source)
+        if android and not args.sign_android:
+            print("已验证未签名 APK、提交和全部附件摘要，未签名或发布。")
+            return
         if android:
             signed = subprocess.run([sys.executable, "-I", str(CI / "sign.py"), str(dist), args.tag],
                                     capture_output=True, timeout=300)

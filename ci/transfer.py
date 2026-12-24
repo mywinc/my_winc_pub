@@ -31,7 +31,7 @@ def scope():
     run = os.environ["GITHUB_RUN_ID"]
     sha = os.environ["GITHUB_SHA"]
     check(repo in ("mywinc/my_winc_pub", "mywinc/my_winc_android_pub"))
-    check(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", ref))
+    check(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?(?:\+ci\.[1-9][0-9]*)?", ref))
     check(run.isdigit() and re.fullmatch("[0-9a-f]{40}", sha))
     return f"{repo}@{sha}/{ref}/{run}"
 
@@ -91,21 +91,43 @@ def extract(archive, root, *, strip=False):
 def crypt(src, dst, *, encrypt):
     global PHASE
     PHASE = "encryption" if encrypt else "authenticated decryption"
-    gpg = shutil.which("gpg")
-    if not gpg and os.name == "nt":
-        gpg = str(Path(os.environ["ProgramFiles"]) / "Git/usr/bin/gpg.exe")
-    if not gpg:
-        gpg = next(str(p) for p in map(Path, ("/opt/homebrew/bin/gpg", "/usr/local/bin/gpg")) if p.is_file())
-    with tempfile.TemporaryDirectory(dir="/tmp" if os.name == "posix" else None) as home:
-        args = [gpg, "--no-options", "--homedir", home, "--batch", "--no-tty",
-                "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--no-symkey-cache",
-                "--output", str(dst)]
+    # Git for Windows bundles MSYS GnuPG, which expects POSIX paths. Avoid
+    # mixing a native Windows home, an MSYS agent and backslash file names.
+    msys = Path(os.environ.get("ProgramFiles", "")) / "Git/usr/bin"
+    if os.name == "nt":
+        gpg = msys / "gpg.exe"
+        check(gpg.is_file() and (msys / "cygpath.exe").is_file())
+    else:
+        gpg = shutil.which("gpg") or next(
+            str(p) for p in map(Path, ("/opt/homebrew/bin/gpg", "/usr/local/bin/gpg")) if p.is_file())
+
+    def local(path):
+        if os.name != "nt":
+            return str(path)
+        return subprocess.check_output([msys / "cygpath.exe", "-u", str(Path(path).resolve())],
+                                       stderr=subprocess.PIPE, text=True).strip()
+
+    with tempfile.TemporaryDirectory(dir="/tmp" if os.name == "posix" else ".") as home:
+        env = dict(os.environ, GNUPGHOME=local(home))
+        args = [gpg, "--no-options", "--batch", "--no-tty", "--pinentry-mode", "loopback",
+                "--passphrase-fd", "0", "--no-symkey-cache", "--output", local(dst)]
         if encrypt:
             args += ["--symmetric", "--cipher-algo", "AES256", "--compress-algo", "none"]
         else:
             args += ["--decrypt"]
-        subprocess.run([*args, str(src)], input=key + b"\n", check=True, capture_output=True)
-        check(dst.is_file() and not dst.is_symlink() and 0 < dst.stat().st_size <= LIMIT)
+        try:
+            result = subprocess.run([*args, local(src)], input=key + b"\n", env=env, capture_output=True)
+            if result.returncode:
+                for signal in (b"invalid option", b"No such file", b"Permission denied", b"agent",
+                               b"Bad session key", b"Bad passphrase", b"invalid packet", b"IPC connect"):
+                    if signal.lower() in result.stderr.lower():
+                        print("Diagnostic GnuPG:", signal.decode("ascii"))
+                raise ValueError()
+            check(dst.is_file() and not dst.is_symlink() and 0 < dst.stat().st_size <= LIMIT)
+        finally:
+            if os.name == "nt" and (msys / "gpgconf.exe").is_file():
+                subprocess.run([msys / "gpgconf.exe", "--kill", "gpg-agent"], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
 
 
 def pack(name, folder, tree=""):
@@ -193,7 +215,7 @@ def snapshot(url, tree):
         version, = re.findall(r"""(?m)^\s*versionName\s+["']([^"']+)["']\s*$""", gradle)
     else:
         version = (WORK / "VERSION").read_text().strip()
-    check("v" + version == os.environ["GITHUB_REF_NAME"])
+    check("v" + version == os.environ["GITHUB_REF_NAME"].split("+", 1)[0])
     Path("source.sha").write_text(match[1] + "\n", encoding="ascii")
     pack("source", WORK, tree)
 
