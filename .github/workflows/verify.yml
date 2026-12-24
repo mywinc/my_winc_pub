@@ -1,8 +1,17 @@
-name: Windows portable SSH
-on: workflow_dispatch
+name: MyWinc Windows checks
+run-name: Windows / ${{ inputs.scope }}
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Select the Windows checks to run
+        type: choice
+        options: [windows-ssh, desktop-settings]
+        required: true
+        default: windows-ssh
 permissions: {}
 concurrency:
-  group: windows-ssh
+  group: windows-verification
   cancel-in-progress: false
 
 jobs:
@@ -86,8 +95,45 @@ jobs:
           except Exception as exc:
               raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
           print("Verified the commit ID and complete Git tree.")
+      - name: Test desktop settings, fonts and release links
+        if: inputs.scope == 'desktop-settings'
+        shell: python -I {0}
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          import re, subprocess, sys
+
+          def check(label, *args):
+              print(f"Checking {label}", flush=True)
+              proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              output = proc.stdout.decode("utf-8", "replace")
+              if proc.returncode:
+                  # Never publish source excerpts, paths, assertion values or full test logs.
+                  for code in sorted(set(re.findall(r"error\[(E\d{4})\]", output))):
+                      print("Compiler diagnostic", code)
+                  for line, column in re.findall(r"(?m)\.rs:(\d+):(\d+)(?:[:\s]|$)", output)[:10]:
+                      print(f"Location {line}:{column}")
+                  for case in re.findall(r"(?m)^test ([a-z0-9_:]+) \.\.\. FAILED\s*$", output):
+                      print("Failed check", case.rsplit("::", 1)[-1])
+                  raise SystemExit(f"{label} failed")
+              if args[0] == "cargo":
+                  totals = re.findall(r"test result: ok\. (\d+) passed; 0 failed", output)
+                  if not totals or not all(map(int, totals)):
+                      raise SystemExit("Missing test results")
+                  print(f"Passed {sum(map(int, totals))} checks")
+
+          check("source inventory", sys.executable, "integrations/provenance/verify_sources.py")
+          check("offline dependencies", sys.executable, "integrations/provenance/cargo_vendor.py")
+          check("toolchain", "rustup", "toolchain", "install")
+          check("translations", "cargo", "test", "--frozen", "-p", "winc-i18n", "--lib")
+          check("desktop interface", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
+                "mywinc_settings_", "mywinc_font_", "mywinc_release_notes_", "mywinc_about_links_",
+                "mywinc_portable_releases_", "mywinc_signed_updates_", "mywinc_network_switches_",
+                "mywinc_theme_gallery_", "mywinc_ui_style_", "deleting_a_custom_theme_confirms_",
+                "settings_window_header_clears_window_controls")
       - name: Verify inputs and build the portable programs
         id: build
+        if: inputs.scope == 'windows-ssh'
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -114,6 +160,7 @@ jobs:
           Invoke-BuildCheck 'packaging' { ./integrations/openssh/package.ps1 -Payload "$PWD/payload" -Output $zip }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/SSH Panel"
       - name: Check the settings window and key management
+        if: steps.build.outcome == 'success'
         run: |
           $check = {
             try {
