@@ -86,7 +86,7 @@ class GitHub:
         # occasionally exits with 22 even when the child completed successfully.
         try:
             result = subprocess.run([*self.command, *args], env=self.env,
-                                    stdout=output, stderr=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.PIPE,
                                     stdin=subprocess.DEVNULL, timeout=timeout)
         except subprocess.TimeoutExpired:
             return None
