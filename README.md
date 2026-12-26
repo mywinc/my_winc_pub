@@ -21,7 +21,7 @@ MyWinc 桌面版的「查看更新」打开本仓库的 Releases 页面。当前
 
 ### 维护者操作
 
-在同级目录检出两个仓库，将复核过的私仓提交打上版本标签并推送。使用配置好系统 pm 代理、gitas、GnuPG 和 Python 3 的 Linux 发布机，在公仓的干净 main 分支操作。确认工作流已与远端同步，设置 `MYWINC_GITAS_ACCOUNT` 和 `tag` 后执行以下命令。
+在同级目录检出两个仓库，将复核过的私仓提交打上版本标签并推送。使用配置好系统 pm 代理、gitas、GnuPG 和 Python 3.8 以上版本的 Linux 发布机，在公仓的干净 main 分支操作。确认工作流已与远端同步，设置 `MYWINC_GITAS_ACCOUNT` 和 `tag` 后执行以下命令。
 
 ```bash
 state="$HOME/.local/state/mywinc-release/$(basename "$PWD")/$tag"
@@ -37,3 +37,30 @@ python3 -I -B ci/release.py "$tag" --state "$state"
 ```bash
 python3 -I -B ci/release.py "$tag" --attempt 2 --state "$state+ci.2"
 ```
+
+### 发布中断后的核对
+
+请在同一台发布机上调度同一仓库。脚本会在写入临时配置时加锁，其他机器不共享这把锁。若推送成功后丢失运行编号，用同一状态目录再次运行 `ci/release.py` 即可按两边的标签、提交和工作流查找唯一运行记录。没有匹配记录时会停止，不会再推标签。
+
+已完成构建后，可用原状态目录执行只读检查。该命令不下载、不签名、不上传，也不清理文件。
+
+```bash
+run=$(cat "$state/run.id")
+python3 -I -B ci/publish.py "$tag" "$run" --state "$state" --check-only
+```
+
+已找到本次草稿时，继续使用原发布命令。恢复时只上传缺少的附件，已有附件的大小、摘要或草稿身份不符会停止。若创建请求的结果始终不明，请先到私仓确认没有同名草稿或发布，再将上面的 `--check-only` 换成 `--retry-create`，允许一次创建请求。完成后再运行原发布命令，复核私仓并清理密文。
+
+### 单独重试 macOS 运行器分配
+
+如果唯一未通过的作业是 macOS 未分配到托管运行器，GitHub 已记录容量错误，且其他平台的加密附件和本地传输密钥仍可用，可以在原状态目录执行以下命令。
+
+```bash
+python3 -I -B ci/retry_macos.py "$tag" --state "$state"
+```
+
+脚本只申请重跑该作业和依赖它的后续作业，不创建标签或发布。运行结束后，使用原来的 `ci/release.py` 命令继续核验。存在其他失败项、手动取消或附件已过期时，请排查原因后使用新的构建编号。
+
+### 测试发布工具
+
+在 Actions 的手动检查中选择 `release-tools`，验证调度、断点恢复和发布检查。该任务只使用临时测试数据，无需私仓源码、发布证书或写入权限。

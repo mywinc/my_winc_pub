@@ -6,7 +6,7 @@ on:
       scope:
         description: Select the Windows checks to run
         type: choice
-        options: [windows-ssh, desktop-settings]
+        options: [windows-ssh, desktop-settings, release-tools]
         required: true
         default: windows-ssh
 permissions: {}
@@ -15,8 +15,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-tools:
+    if: inputs.scope == 'release-tools' && github.ref == 'refs/heads/main' && github.repository == 'mywinc/my_winc_pub'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check dispatch and publication using local fixtures
+        run: python3 -I -B -m unittest discover -s ci -p 'test_*.py' -v
+
   verify:
-    if: github.repository == 'mywinc/my_winc_pub' && github.ref == 'refs/heads/main'
+    if: inputs.scope != 'release-tools' && github.repository == 'mywinc/my_winc_pub' && github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 45
     env:

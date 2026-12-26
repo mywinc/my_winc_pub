@@ -1,7 +1,6 @@
 """Start or resume one tagged build, verify its private release and remove its ciphertext."""
 import argparse
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -13,8 +12,8 @@ import time
 sys.dont_write_bytecode = True
 CI = Path(__file__).resolve().parent
 sys.path.insert(0, str(CI))
-from publish import (ANDROID, DESKTOP, WORKFLOW, GitHub, draft_marker, public_checkout,
-                     require, state_value)
+from publish import GitHub, Publication, WORKFLOW, public_checkout, require, state_value, write_once
+from start import NAMES, dispatch_lock, find_run, secret_names
 
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?"
 DESKTOP_ARTIFACTS = {"source", "linux", "windows", "openssh", "verified-windows",
@@ -56,35 +55,13 @@ def wait_for_run(gh, repo, public_tag, run_id, workflow):
 
 
 def published(gh, target, args, source, workflow, android):
-    # A previous invocation may have been interrupted after GitHub accepted PATCH.
-    # Check its original receipt before skipping publication or deleting anything.
-    record = args.state / "draft-id"
-    if not record.exists():
+    if not os.path.lexists(args.state / "draft-id"):
         return False
-    identifier = state_value(record, "[1-9][0-9]*")
-    marker = draft_marker(args, target, source, workflow, False)
-    item = gh.read(f"repos/{target}/releases/{identifier}")
-    require(item["id"] == int(identifier) and item["tag_name"] == args.tag
-            and item["prerelease"] == ("-rc." in args.tag) and marker in item["body"],
-            "私仓发布与本次调度的记录不符。")
-    if item["draft"]:
+    publication = Publication(gh, target, args, source, workflow, android)
+    item = publication.lookup()
+    if not item or item["draft"]:
         return False
-    receipt = args.state / "verified.json"
-    info = receipt.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-            and not info.st_mode & 0o077 and 0 < info.st_size <= 65536,
-            "本地附件校验记录缺失或权限异常。")
-    hashes = json.loads(receipt.read_text(encoding="utf-8"))
-    names = ANDROID | {"my_winc_android.apk", "signature.txt"} if android else DESKTOP
-    assets = item["assets"]
-    require(set(hashes) == names and len(assets) == len(names)
-            and {asset["name"] for asset in assets} == names, "私仓附件清单不符。")
-    for asset in assets:
-        digest = hashes[asset["name"]]
-        require(re.fullmatch("[a-f0-9]{64}", digest) and asset["state"] == "uploaded"
-                and asset["size"] > 0 and asset.get("digest") == "sha256:" + digest,
-                "私仓附件未通过完整性复核。")
-    print(f"已确认私仓发布 https://github.com/{target}/releases/tag/{args.tag}", flush=True)
+    publication.describe(item)
     return True
 
 
@@ -117,6 +94,20 @@ def cleanup(gh, repo, run_id, workflow, names):
     raise SystemExit("本次加密附件尚未清理完成。请使用同一状态目录重试。")
 
 
+def recover_run(gh, repo, state, tag, public_tag, source, workflow):
+    # Reconcile a lost push response without repushing the tag or rewriting secrets.
+    state_value(state / "transfer.key", "[a-f0-9]{64}")
+    with dispatch_lock(repo):
+        require(not secret_names(gh, repo).intersection(NAMES),
+                "仍有临时配置，请先核对上次调度和清理记录。")
+        gh.private_target(repo[:-4], tag, source)
+        gh.tag(repo, public_tag, workflow)
+        run_id = find_run(gh, repo, workflow, public_tag)
+        require(run_id, "未找到对应构建，请核对标签和 Actions 记录。未重新推送。")
+        write_once(state / "run.id", run_id)
+        print("已通过公仓和私仓标签恢复运行编号。", flush=True)
+
+
 def run(args):
     require(re.fullmatch(TAG, args.tag), "版本标签格式错误。")
     require(args.state.is_absolute() and not args.state.is_symlink(), "请提供状态目录的绝对路径。")
@@ -133,10 +124,15 @@ def run(args):
     # Separate lock from publish.py's directory lock so the child can take its own.
     lock = os.open(args.state / "release.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        resume(args, repo, android)
+    finally:
+        os.close(lock)
+
+
+def resume(args, repo, android):
     source = state_value(args.state / "source.sha", "[a-f0-9]{40}")
     workflow = state_value(args.state / "workflow.sha", "[a-f0-9]{40}")
-    require((args.state / "run.id").exists(), "缺失运行编号，请先检查上次标签推送和临时配置。")
-    args.run_id = state_value(args.state / "run.id", "[1-9][0-9]*")
     record = args.state / "public.tag"
     public_tag = state_value(record, re.escape(args.tag) + r"(?:\+ci\.[1-9][0-9]*)?") if record.exists() else args.tag
     if args.attempt is not None:
@@ -144,6 +140,9 @@ def run(args):
         require(public_tag == expected, "指定的调度次数与已有记录不符，请为新调度指定新状态目录。")
     gh = GitHub()
     target = repo[:-4]
+    if not (args.state / "run.id").exists():
+        recover_run(gh, repo, args.state, args.tag, public_tag, source, workflow)
+    args.run_id = state_value(args.state / "run.id", "[1-9][0-9]*")
     wait_for_run(gh, repo, public_tag, args.run_id, workflow)
     gh.verify_run(repo, public_tag, args.run_id, workflow)
     gh.private_target(target, args.tag, source)
@@ -151,7 +150,7 @@ def run(args):
     if not done:
         sign = ["--sign-android"] if args.sign_android else []
         helper("publish.py", args.tag, args.run_id, "--state", args.state, *sign)
-    if android and not args.sign_android:
+    if not done and android and not args.sign_android:
         cleanup(gh, repo, args.run_id, workflow, {"source"})
         print("未启用 APK 签名，本次不清理未签名密文和传输密钥。")
         return
