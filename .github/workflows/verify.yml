@@ -164,6 +164,11 @@ jobs:
           check("translations", "cargo", "test", "--frozen", "-p", "winc-i18n", "--lib")
           check("GitHub browser", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
                 "mywinc_github_")
+          check("Editor and proxy regression", "cargo", "test", "--frozen", "-p", "winc-editor", "--lib", "--",
+                "proxy::tests::", "same_named_tool_output", "readonly_rejects_edits_but_moves",
+                "read_only_documents_and_oversized_ranges_are_refused")
+          check("Project navigation", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
+                "go_to_definition_beside_keeps", "a_member_call_goes_to_the_receiver_type")
           check("theme palettes", "cargo", "test", "--frozen", "-p", "winc-theme", "--lib", "--", "mywinc_")
           check("theme gallery", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
                 "mywinc_theme_gallery_")
