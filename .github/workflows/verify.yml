@@ -125,7 +125,7 @@ jobs:
                   print(line)
           if run.returncode:
               raise SystemExit("C interoperability check failed")
-      - name: Test desktop settings, theme palettes, fonts and release links
+      - name: Test desktop settings, GitHub browsing, themes and release links
         if: inputs.scope == 'desktop-settings'
         shell: python -I {0}
         env:
@@ -156,6 +156,8 @@ jobs:
           check("offline dependencies", sys.executable, "integrations/provenance/cargo_vendor.py")
           check("toolchain", "rustup", "toolchain", "install")
           check("translations", "cargo", "test", "--frozen", "-p", "winc-i18n", "--lib")
+          check("GitHub browser", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
+                "mywinc_github_")
           check("theme palettes", "cargo", "test", "--frozen", "-p", "winc-theme", "--lib", "--", "mywinc_")
           check("theme gallery", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
                 "mywinc_theme_gallery_")
