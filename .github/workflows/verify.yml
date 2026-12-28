@@ -108,7 +108,7 @@ jobs:
           except Exception as exc:
               raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
           print("Verified the commit ID and complete Git tree.")
-      - name: Test desktop settings, fonts and release links
+      - name: Test desktop settings, theme palettes, fonts and release links
         if: inputs.scope == 'desktop-settings'
         shell: python -I {0}
         env:
@@ -139,10 +139,13 @@ jobs:
           check("offline dependencies", sys.executable, "integrations/provenance/cargo_vendor.py")
           check("toolchain", "rustup", "toolchain", "install")
           check("translations", "cargo", "test", "--frozen", "-p", "winc-i18n", "--lib")
+          check("theme palettes", "cargo", "test", "--frozen", "-p", "winc-theme", "--lib", "--", "mywinc_")
+          check("theme gallery", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
+                "mywinc_theme_gallery_")
           check("desktop interface", "cargo", "test", "--frozen", "-p", "winc-app", "--lib", "--",
                 "mywinc_settings_", "mywinc_font_", "mywinc_release_notes_", "mywinc_about_links_",
                 "mywinc_portable_releases_", "mywinc_signed_updates_", "mywinc_network_switches_",
-                "mywinc_theme_gallery_", "mywinc_ui_style_", "deleting_a_custom_theme_confirms_",
+                "mywinc_ui_style_", "deleting_a_custom_theme_confirms_",
                 "settings_window_header_clears_window_controls")
       - name: Verify inputs and build the portable programs
         id: build
