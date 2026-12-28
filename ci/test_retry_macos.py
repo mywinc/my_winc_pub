@@ -58,6 +58,33 @@ class CapacityTest(unittest.TestCase):
         self.gh.invoke.assert_called_once_with("api", "--method", "POST", mac.BASE + "/actions/jobs/99/rerun")
         self.assertFalse(self.secrets)
 
+    def add_password_failure(self):
+        self.jobs.append(dict(name="windows-checks", status="completed", conclusion="success"))
+        self.jobs.append(dict(name="accounts", id=101, status="completed", conclusion="failure",
+                              run_id=123, head_sha=SHA, steps=[
+                                  dict(name=mac.PASSWORD, conclusion="failure"),
+                                  dict(name=mac.KEY, conclusion="success"),
+                                  dict(name=mac.PANEL, conclusion="success")]))
+
+    def test_verify_only_keeps_password_failure_and_retries_only_the_mac(self):
+        self.add_password_failure()
+        self.rejected()
+        mac.retry(self.gh, self.state, TAG, verify_only=True)
+        self.gh.invoke.assert_called_once_with("api", "--method", "POST", mac.BASE + "/actions/jobs/99/rerun")
+        self.assertFalse(self.secrets)
+
+    def test_verify_only_refuses_unverified_other_jobs(self):
+        self.add_password_failure()
+        for field, value in (("run_id", 100), ("head_sha", SOURCE), ("steps", self.jobs[-1]["steps"][:2])):
+            with self.subTest(field=field), patch.dict(self.jobs[-1], {field: value}):
+                with self.assertRaises(SystemExit):
+                    mac.retry(self.gh, self.state, TAG, verify_only=True)
+        self.jobs[-1]["steps"][1]["conclusion"] = "failure"
+        with self.assertRaises(SystemExit):
+            mac.retry(self.gh, self.state, TAG, verify_only=True)
+        self.gh.invoke.assert_not_called()
+        mac.managed.assert_not_called()
+
     def rejected(self):
         with self.assertRaises(SystemExit):
             mac.retry(self.gh, self.state, TAG)

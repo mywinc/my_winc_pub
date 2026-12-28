@@ -16,15 +16,33 @@ from start import NAMES, cleanup, dispatch_lock, managed, secret_names
 REPO = "mywinc/my_winc_pub"
 BASE = "repos/" + REPO
 MAC = {"mac (macos-26, arm64)", "mac (macos-26-intel, x86_64)"}
+PASSWORD = "Verify password login and SFTP with a disposable standard account"
+KEY = "Verify public key login and SFTP with a disposable standard account"
+PANEL = "Check the settings window and key management"
 
 
-def capacity_job(gh, run_id, workflow):
+def capacity_job(gh, run_id, workflow, *, verify_only=False):
     path = f"{BASE}/actions/runs/{run_id}"
     jobs = gh.read(path + "/jobs?filter=latest&per_page=100")
     items = jobs["jobs"]
     require(jobs["total_count"] == len(items) and all(j["status"] == "completed" for j in items),
             "请等待整次构建结束。")
     candidates = [j for j in items if j["conclusion"] not in ("success", "skipped")]
+    if verify_only:
+        # The accounts job is independent of both Mac architectures. Never
+        # retry it, substitute a passing result, or authorize publication.
+        accounts = [j for j in candidates if j.get("name") == "accounts"]
+        require(len(candidates) == 2 and len(accounts) == 1, "仅适用于单独的密码检查失败和 macOS 未分配。")
+        account = accounts[0]
+        steps = account["steps"]
+        require(account["run_id"] == int(run_id) and account["head_sha"] == workflow
+                and account["conclusion"] == "failure"
+                and [(s["name"], s["conclusion"]) for s in steps if s["conclusion"] != "success"]
+                == [(PASSWORD, "failure")]
+                and {KEY, PANEL} <= {s["name"] for s in steps if s["conclusion"] == "success"}
+                and any(j.get("name") == "windows-checks" and j["conclusion"] == "success" for j in items),
+                "Windows 验证结果不符合仅补测 macOS 的要求。")
+        candidates.remove(account)
     require(len(candidates) == 1, "存在其他失败项或没有可重试的任务。")
     job = candidates[0]
     require(job["name"] in MAC and job["run_id"] == int(run_id)
@@ -44,7 +62,7 @@ def capacity_job(gh, run_id, workflow):
     return job["id"]
 
 
-def retry(gh, state, tag):
+def retry(gh, state, tag, *, verify_only=False):
     info = state.lstat()
     require(state.is_absolute() and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077 and re.fullmatch(TAG, tag), "请核对版本和状态目录。")
@@ -61,7 +79,7 @@ def retry(gh, state, tag):
             and run["head_branch"] == public and run["path"] == WORKFLOW and run["event"] == "push"
             and run["status"] == "completed" and run["conclusion"] in ("cancelled", "failure"),
             "构建身份或状态不符。")
-    job_id = capacity_job(gh, run_id, workflow)
+    job_id = capacity_job(gh, run_id, workflow, verify_only=verify_only)
     key = state_value(state / "transfer.key", "[0-9a-f]{64}")
     require(not NAMES.intersection(secret_names(gh, REPO)), "已有临时配置，未覆盖。")
     try:
@@ -85,11 +103,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Only retry Mac capacity after an independent Windows password check failure.")
     args = parser.parse_args()
     os.umask(0o077)
     require(public_checkout() == REPO, "仅适用于桌面工作流。")
     try:
         with dispatch_lock(REPO):
-            retry(GitHub(), args.state, args.tag)
+            retry(GitHub(), args.state, args.tag, verify_only=args.verify_only)
     except Exception as error:
         raise SystemExit(f"未能确认调度（{type(error).__name__}），请核对运行记录和临时配置。") from None
