@@ -9,6 +9,11 @@ on:
         options: [windows-ssh, desktop-settings, release-tools, frp-linux]
         required: true
         default: windows-ssh
+      github_device_check:
+        description: With desktop-settings, request one GitHub device challenge without signing in
+        type: boolean
+        required: false
+        default: false
       portable_preview:
         description: Retain an encrypted Windows SSH test ZIP for one day (requires a one-use transfer key)
         type: boolean
@@ -130,8 +135,9 @@ jobs:
         shell: python -I {0}
         env:
           CARGO_PROFILE_TEST_DEBUG: '0'
+          CHECK_GITHUB_DEVICE: ${{ inputs.github_device_check }}
         run: |
-          import re, subprocess, sys
+          import os, re, subprocess, sys
 
           def check(label, *args):
               print(f"Checking {label}", flush=True)
@@ -166,6 +172,9 @@ jobs:
                 "mywinc_portable_releases_", "mywinc_signed_updates_", "mywinc_network_switches_",
                 "mywinc_ui_style_", "deleting_a_custom_theme_confirms_",
                 "settings_window_header_clears_window_controls")
+          if os.environ.get("CHECK_GITHUB_DEVICE") == "true":
+              check("GitHub device challenge", "cargo", "test", "--frozen", "-p", "winc-app",
+                    "--lib", "--", "--ignored", "mywinc_github_live_device_challenge")
       - name: Verify inputs and build the portable programs
         id: build
         if: inputs.scope == 'windows-ssh'
