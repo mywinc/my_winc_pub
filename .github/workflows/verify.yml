@@ -1,17 +1,17 @@
-name: MyWinc Windows checks
-run-name: Windows / ${{ inputs.scope }}
+name: MyWinc component checks
+run-name: ${{ inputs.scope == 'frp-linux' && 'Linux' || 'Windows' }} / ${{ inputs.scope }}
 on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Select the Windows checks to run
+        description: Select the component checks to run
         type: choice
-        options: [windows-ssh, desktop-settings, release-tools]
+        options: [windows-ssh, desktop-settings, release-tools, frp-linux]
         required: true
         default: windows-ssh
 permissions: {}
 concurrency:
-  group: windows-verification
+  group: ${{ inputs.scope == 'frp-linux' && 'frp-linux-verification' || 'windows-verification' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
 
   verify:
     if: inputs.scope != 'release-tools' && github.repository == 'mywinc/my_winc_pub' && github.ref == 'refs/heads/main'
-    runs-on: windows-2022
+    runs-on: ${{ inputs.scope == 'frp-linux' && 'ubuntu-24.04' || 'windows-2022' }}
     timeout-minutes: 45
     env:
       CARGO_NET_OFFLINE: 'true'
@@ -108,6 +108,18 @@ jobs:
           except Exception as exc:
               raise SystemExit(f"Failed during {phase} ({type(exc).__name__})") from None
           print("Verified the commit ID and complete Git tree.")
+      - name: Check C client and server interoperability on loopback
+        if: inputs.scope == 'frp-linux'
+        shell: python -I {0}
+        run: |
+          import re, subprocess, sys
+          run = subprocess.run([sys.executable, "-I", "integrations/frp/tests/ci.py"],
+                               capture_output=True, text=True, timeout=360)
+          for line in run.stdout.splitlines():
+              if re.fullmatch(r"FRP (?:stage|passed|failed) [a-z0-9_-]{1,32}(?: [0-9]+)?", line):
+                  print(line)
+          if run.returncode:
+              raise SystemExit("C interoperability check failed")
       - name: Test desktop settings, theme palettes, fonts and release links
         if: inputs.scope == 'desktop-settings'
         shell: python -I {0}
