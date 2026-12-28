@@ -9,6 +9,11 @@ on:
         options: [windows-ssh, desktop-settings, release-tools, frp-linux]
         required: true
         default: windows-ssh
+      portable_preview:
+        description: Retain an encrypted Windows SSH test ZIP for one day (requires a one-use transfer key)
+        type: boolean
+        required: false
+        default: false
 permissions: {}
 concurrency:
   group: ${{ inputs.scope == 'frp-linux' && 'frp-linux-verification' || 'windows-verification' }}
@@ -174,7 +179,14 @@ jobs:
                 ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | Select-Object -First 5)
               $line = $_.InvocationInfo.ScriptLineNumber
               throw "$Label failed at line $line. Compiler codes $codes"
-            } finally { Remove-Item "$env:RUNNER_TEMP\stage.log" -Force -ErrorAction SilentlyContinue }
+            } finally {
+              if ($Label -eq 'native tools') {
+                Get-Content -LiteralPath "$env:RUNNER_TEMP\stage.log" -ErrorAction SilentlyContinue |
+                  Where-Object { $_ -cmatch '^FRP (stage|passed|failed) [a-z0-9_-]{1,32}( [0-9]+)?$' } |
+                  ForEach-Object { Write-Host $_ }
+              }
+              Remove-Item "$env:RUNNER_TEMP\stage.log" -Force -ErrorAction SilentlyContinue
+            }
           }
           Invoke-BuildCheck 'source inventory' { python integrations/provenance/verify_sources.py }
           Invoke-BuildCheck 'native tools' { ./integrations/openssh/build.ps1 -Destination "$PWD/payload" }
@@ -188,6 +200,7 @@ jobs:
           Invoke-BuildCheck 'packaging' { ./integrations/openssh/package.ps1 -Payload "$PWD/payload" -Output $zip }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/SSH Panel"
       - name: Check the settings window and key management
+        id: panel
         if: steps.build.outcome == 'success'
         run: |
           $check = {
@@ -211,6 +224,7 @@ jobs:
             throw 'Settings panel check failed'
           }
       - name: Check public key login and SFTP on loopback
+        id: key_login
         if: "!cancelled() && steps.build.outcome == 'success'"
         env:
           LOGIN_MODE: key
@@ -233,6 +247,52 @@ jobs:
             Get-Content "$env:RUNNER_TEMP\login-$env:LOGIN_MODE-error" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
             throw 'Windows login check failed'
           }
+      # Test builds stay separate from tagged candidates. Only the original,
+      # pre-test allowlisted ZIP may leave the runner, always encrypted.
+      - name: Encrypt the portable SSH preview
+        id: seal
+        if: success() && inputs.scope == 'windows-ssh' && inputs.portable_preview && steps.panel.outcome == 'success' && steps.key_login.outcome == 'success'
+        shell: python -I {0}
+        env:
+          TRANSFER_KEY: ${{ secrets.TRANSFER_KEY }}
+        run: |
+          import os, re, subprocess, tempfile
+          from pathlib import Path
+          key = os.environ.pop("TRANSFER_KEY").strip()
+          if not re.fullmatch("[a-f0-9]{64}", key):
+              raise SystemExit("Missing one-use transfer key")
+          tools = Path(os.environ["ProgramFiles"]) / "Git/usr/bin"
+          root = Path(os.environ["RUNNER_TEMP"])
+          source = root / "MyWinc-SSH.zip"
+          output = root / "MyWinc-SSH.zip.gpg"
+          if not source.is_file() or source.is_symlink() or output.exists():
+              raise SystemExit("Unexpected portable preview path")
+          def posix(path):
+              return subprocess.check_output([tools / "cygpath.exe", "-u", str(path)],
+                                             stderr=subprocess.PIPE, text=True).strip()
+          with tempfile.TemporaryDirectory(dir=root) as home:
+              env = dict(os.environ, GNUPGHOME=posix(home))
+              try:
+                  args = [tools / "gpg.exe", "--no-options", "--batch", "--no-tty",
+                          "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--no-symkey-cache",
+                          "--output", posix(output), "--symmetric", "--cipher-algo", "AES256",
+                          "--compress-algo", "none", posix(source)]
+                  result = subprocess.run(args, input=(key + "\n").encode("ascii"), env=env,
+                                          capture_output=True, timeout=90)
+                  if result.returncode or not output.is_file() or output.stat().st_size < source.stat().st_size:
+                      raise SystemExit("Could not seal portable preview")
+              finally:
+                  subprocess.run([tools / "gpgconf.exe", "--kill", "gpg-agent"], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+      - name: Keep encrypted test output for one day
+        if: success() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sealed-ssh-preview
+          path: ${{ runner.temp }}/MyWinc-SSH.zip.gpg
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
       - name: Check password login and SFTP on loopback
         if: "!cancelled() && steps.build.outcome == 'success'"
         env:
