@@ -22,9 +22,14 @@ DIST = Path("dist")
 SCRIPTS = Path("integrations/openssh")
 PROVENANCE = Path("integrations/provenance")
 WIN_ZIP = "MyWinc-Windows-x64-Portable.zip"
+SSH_ZIP = "MyWinc-OpenSSH-Windows-x64-Portable.zip"
 LINUX_TAR = "MyWinc-Linux-x64-Portable.tar.gz"
+RELAY_TAR = "mywinc-relay-linux-x64.tar.gz"
 TOOLS = ("winc", "winc-pty", "winc-agent")
 PLUGINS = ("claude-code", "codex")
+RELEASE_CHECK = "release manifest and binary imports"
+PORTABLE_ARCHIVES = {WIN_ZIP, SSH_ZIP, LINUX_TAR, RELAY_TAR, "MyWinc-macOS-Universal-Portable.zip",
+                     *(f"mywinc.{plugin}.zip" for plugin in PLUGINS)}
 LINUX_SERVER = "winc-server-Linux-x86_64"
 WIN_SERVER = "winc-server-Windows-x86_64"
 phase = "workflow configuration"
@@ -36,12 +41,29 @@ def progress(label):
     print("Checking", label, flush=True)
 
 
+def release_diagnostics(log):
+    # Archive names, failed comparisons and traceback source text stay on the runner.
+    names = re.findall(r"(?m)^Verified portable archive ([A-Za-z0-9_.-]+): [1-9][0-9]* files\r?$", log)
+    print("Verified portable archives", len(PORTABLE_ARCHIVES.intersection(names)), "of", len(PORTABLE_ARCHIVES))
+    frames = re.findall(
+        r'(?m)^  File "(?:[^"\r\n]*[/\\])?(check_release|runtime_imports)\.py", line ([1-9][0-9]{0,4})'
+        r'(?:, in [^\r\n]+)?\r?$', log)
+    for script, line in frames[-6:]:
+        label = "Release check line" if script == "check_release" else "Runtime imports line"
+        print(label, int(line))
+
+
 def run(label, *args, timeout=None):
     progress(label)
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, timeout=timeout)
     if result.returncode:
         log = result.stdout.decode("utf-8", "replace")
+        failure = SystemExit(f"Failed during {phase} (exit {result.returncode})")
+        if label == RELEASE_CHECK:
+            # Manifest values can resemble compiler diagnostics or Windows error numbers.
+            release_diagnostics(log)
+            raise failure
         for code in sorted(set(re.findall(r"\b(?:E|MSB|C|LNK|CS)\d{4}\b", log)))[:8]:
             print("Diagnostic", code)
         if re.search(r"\b1314\b", log):
@@ -55,7 +77,7 @@ def run(label, *args, timeout=None):
         failed = re.findall(r"(?m)^test [a-z0-9_:]+ \.\.\. FAILED\s*$", log)
         if failed:
             print("Failed cases", len(failed))
-        raise SystemExit(f"Failed during {phase} (exit {result.returncode})")
+        raise failure
     return result.stdout
 
 
@@ -204,7 +226,7 @@ def desktop(system):
             shutil.copy2(executable, harness / f"{name}.exe")
     else:
         copy_files(bundle, TARGET / "winc-watch", TARGET / "winc-relay-server")
-        run("relay bundle", "tar", "-czf", STAGE / DIST / "mywinc-relay-linux-x64.tar.gz",
+        run("relay bundle", "tar", "-czf", STAGE / DIST / RELAY_TAR,
             "-C", bundle, "winc-agent", "winc-relay-server", "README.zh-CN.md", "studio.conf",
             "LICENSE", "NOTICE")
 
@@ -242,7 +264,7 @@ def verify_windows():
     copy_files(TARGET, bundle / "winc-pty.exe")
     shutil.copy2(bundle / WIN_SERVER, TARGET / "winc-server.exe")
     copy_files(bundle, linux / "bundle" / LINUX_SERVER)
-    archive = DIST / "MyWinc-OpenSSH-Windows-x64-Portable.zip"
+    archive = DIST / SSH_ZIP
     powershell("portable SSH package", "package.ps1", "-Payload", payload.resolve(),
                "-Output", archive.resolve())
     powershell("Windows SSH, ConPTY and assistants", "test-windows.ps1", "-Archive", archive.resolve())
@@ -266,7 +288,7 @@ def package():
         (linux / name).chmod(0o755)
     (linux / "data").chmod(0o700)
     run("Linux portable archive", "tar", "-czf", DIST / LINUX_TAR, "-C", linux, ".")
-    run("release manifest and binary imports", python(), PROVENANCE / "check_release.py", DIST)
+    run(RELEASE_CHECK, python(), PROVENANCE / "check_release.py", DIST)
     (DIST / "commit.txt").write_text(os.environ["GITHUB_SHA"] + "\n", encoding="ascii")
     checksums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
                         for p in sorted(DIST.iterdir()))
