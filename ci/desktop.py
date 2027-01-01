@@ -73,7 +73,23 @@ def powershell(label, script, *args, desktop=False):
 
 
 def cargo_test(label, *args):
-    run(label, "cargo", "test", "--release", "--frozen", *args)
+    return run(label, "cargo", "test", "--release", "--frozen", *args)
+
+
+def windows_editor_tests():
+    # Match the offline editor and navigation checks in desktop-settings.
+    for label, package, filters in (
+        ("editor and proxy regression", "winc-editor",
+         ("proxy::tests::", "same_named_tool_output", "readonly_rejects_edits_but_moves",
+          "read_only_documents_and_oversized_ranges_are_refused")),
+        ("project navigation", "winc-app",
+         ("go_to_definition_beside_keeps", "a_member_call_goes_to_the_receiver_type")),
+    ):
+        report = cargo_test(label, "-p", package, "--lib", "--", *filters)
+        totals = re.findall(rb"test result: ok\. (\d+) passed; 0 failed", report)
+        if not totals or not all(map(int, totals)):
+            raise ValueError("missing test results")
+        print(f"Passed {sum(map(int, totals))} checks", flush=True)
 
 
 def layout_tests(*target):
@@ -118,7 +134,9 @@ def desktop(system):
         "-p", "winc-pty", "-p", "winc-server", "-p", "winc-relay", "-p", "winc-watch")
     cargo_test("remote files and relay", "-p", "winc-relay", "-p", "winc-server", "--no-fail-fast")
     cargo_test("translations", "-p", "winc-i18n", "--lib")
-    if not windows:
+    if windows:
+        windows_editor_tests()
+    else:
         cargo_test("Markdown boundaries", "-p", "winc-preview", "--lib", "--",
                    "currency_and_cross_cell_dollars_do_not_merge_cells_or_form_math",
                    "pipes_in_table_formulas_stay_in_the_cell")
