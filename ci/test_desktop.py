@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -82,3 +83,45 @@ class DesktopChecks(unittest.TestCase):
                     self.assertEqual(out.getvalue().strip(), "Panel renders " +
                                      ("5" if mode == "incomplete" else "6") + " of 6")
                     self.assertEqual(list(root.iterdir()), [])
+
+    def test_panel_report_accepts_only_bounded_ascii_numbers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            report = output / "panel.failure"
+            for invalid in (b"secret", b"0 0", b"0 123456", b"-2147483649 15", b"2147483648 15",
+                            b"-1 1,2,3,4,5,6", b"1 2\n::notice::private", b"0 5\xff", b"0 " * 256):
+                report.write_bytes(invalid)
+                with self.subTest(invalid=invalid), redirect_stdout(StringIO()) as out:
+                    desktop.panel_diagnostics(output)
+                    self.assertEqual(out.getvalue(), "")
+            report.write_bytes(b"-2146233087 485,490")
+            with redirect_stdout(StringIO()) as out:
+                desktop.panel_diagnostics(output)
+            self.assertEqual(out.getvalue().splitlines(), [
+                "Panel HRESULT -2146233087", "Fixture ui line 485", "Fixture ui line 490"])
+
+    def test_panel_driver_keeps_the_stack_without_forwarding_a_private_error(self):
+        # pwsh is preinstalled on the hosted Ubuntu runner. Use a synthetic script only.
+        shell = shutil.which("pwsh")
+        self.assertIsNotNone(shell)
+        with tempfile.TemporaryDirectory(prefix="panel fixture ") as folder:
+            root = Path(folder)
+            test = root / "integrations/openssh/test-ui.ps1"
+            test.parent.mkdir(parents=True)
+            test.write_text("param($Root, $Output)\nfunction Fail-Check {\n"
+                            "    throw 'private simulated error'\n}\nFail-Check\n", encoding="ascii")
+            args = [shell, "-NoProfile", "-NonInteractive", "-File", desktop.ROOT / "ci/panel.ps1",
+                    "-Root", root, "-Output", root]
+            result = subprocess.run(args, cwd=root, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(b"private simulated error", result.stdout + result.stderr)
+            with redirect_stdout(StringIO()) as out:
+                desktop.panel_diagnostics(root)
+            lines = out.getvalue().splitlines()
+            self.assertRegex(lines[0], r"^Panel HRESULT -?[0-9]+$")
+            self.assertEqual(lines[1:], ["Fixture ui line 3", "Fixture ui line 5"])
+            (root / "panel.failure").unlink()
+            test.write_text("param($Root, $Output)\nif ($Root -ne $Output) { throw 'paths differ' }\n",
+                            encoding="ascii")
+            self.assertEqual(subprocess.run(args, cwd=root, capture_output=True, timeout=30).returncode, 0)
+            self.assertFalse((root / "panel.failure").exists())

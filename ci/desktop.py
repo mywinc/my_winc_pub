@@ -96,7 +96,23 @@ def copy_files(destination, *files):
 
 def powershell(label, script, *args, desktop=False):
     shell = ["powershell.exe", "-STA"] if desktop else ["pwsh"]
-    run(label, *shell, "-NoProfile", "-NonInteractive", "-File", SCRIPTS / script, *args)
+    path = ROOT / "ci/panel.ps1" if desktop and script == "test-ui.ps1" else SCRIPTS / script
+    run(label, *shell, "-NoProfile", "-NonInteractive", "-File", path, *args)
+
+
+def panel_diagnostics(output):
+    # Read only the isolated numeric report. No private paths, test text or exception strings.
+    report = output / "panel.failure"
+    if report.is_symlink() or not report.is_file() or report.stat().st_size > 48:
+        return
+    data = report.read_bytes()
+    match = re.fullmatch(rb"(-?[0-9]{1,10}) ((?:[1-9][0-9]{0,4}(?:,[1-9][0-9]{0,4}){0,4})?)", data)
+    if not match or not -(2**31) <= int(match[1]) < 2**31:
+        return
+    print("Panel HRESULT", int(match[1]))
+    for line in match[2].split(b","):
+        if line:
+            print("Fixture ui line", int(line))
 
 
 def panel_checks(root):
@@ -106,6 +122,9 @@ def panel_checks(root):
         try:
             powershell("panel and key management", "test-ui.ps1", "-Root", root.resolve(),
                        "-Output", output, desktop=True)
+        except SystemExit:
+            panel_diagnostics(output)
+            raise
         finally:
             rendered = set()
             for image in output.glob("*.png"):
