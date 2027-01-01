@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +46,10 @@ def run(label, *args, timeout=None):
             print("Diagnostic", code)
         if re.search(r"\b1314\b", log):
             print("Windows error 1314: a required privilege is not held by the client")
+        # Only expose the fixture line, never the path, source excerpt or exception.
+        for kind, line in re.findall(
+                r"(?i)\btest-(ui|password)\.ps1:\s*(?:line\s+)?([1-9][0-9]{0,4})\b", log)[:5]:
+            print("Fixture", kind.lower(), "line", int(line))
         for line, column in re.findall(r"\.rs:(\d{1,6}):(\d{1,5})\b", log)[:5]:
             print(f"Rust diagnostic at line {line}, column {column}")
         failed = re.findall(r"(?m)^test [a-z0-9_:]+ \.\.\. FAILED\s*$", log)
@@ -70,6 +75,27 @@ def copy_files(destination, *files):
 def powershell(label, script, *args, desktop=False):
     shell = ["powershell.exe", "-STA"] if desktop else ["pwsh"]
     run(label, *shell, "-NoProfile", "-NonInteractive", "-File", SCRIPTS / script, *args)
+
+
+def panel_checks(root):
+    # Count only this invocation's complete images. The images stay on the runner.
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+        output = Path(folder)
+        try:
+            powershell("panel and key management", "test-ui.ps1", "-Root", root.resolve(),
+                       "-Output", output, desktop=True)
+        finally:
+            rendered = set()
+            for image in output.glob("*.png"):
+                match = re.fullmatch(r"0([1-6])-[a-z]+\.png", image.name)
+                if not match or image.is_symlink() or not image.is_file() or image.stat().st_size < 4096:
+                    continue
+                with image.open("rb") as stream:
+                    if stream.read(8) == b"\x89PNG\r\n\x1a\n":
+                        rendered.add(match[1])
+            print("Panel renders", len(rendered), "of 6", flush=True)
+        if len(rendered) != 6:
+            raise ValueError("missing panel previews")
 
 
 def cargo_test(label, *args):
@@ -268,10 +294,7 @@ def main(task):
         powershell(f"standard-user {task} login and SFTP", "test-password.ps1", "-Root",
                    Path("SSH Panel").resolve(), "-Mode", task)
     elif task == "panel":
-        powershell("panel and key management", "test-ui.ps1", "-Root",
-                   Path("SSH Panel").resolve(), "-Output", Path("previews").resolve(), desktop=True)
-        if not any(Path("previews").glob("*.png")):
-            raise ValueError("missing panel previews")
+        panel_checks(Path("SSH Panel"))
     elif task in ("linux", "windows"):
         desktop(task)
     elif task in ("arm64", "x86_64"):
